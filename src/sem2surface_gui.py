@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox
 import numpy as np
 from PIL import Image, ImageTk
 
-from sem2surface import construct_surface, get_pixel_width
+from sem2surface import CropBounds, _load_detector_data, construct_surface, get_pixel_width
 
 
 DEFAULT_Z_SCALE = 2.1727243e2
@@ -38,6 +38,119 @@ def _prepare_preview_image(source: Image.Image) -> Image.Image:
     return source.convert("RGB")
 
 
+def _shade_crop(
+    image: Image.Image, bounds: CropBounds, source_size: tuple[int, int]
+) -> Image.Image:
+    width, height = source_size
+    left, top, right, bottom = bounds
+    box = (
+        left * image.width // width,
+        top * image.height // height,
+        (right * image.width + width - 1) // width,
+        (bottom * image.height + height - 1) // height,
+    )
+    shaded = Image.blend(image, Image.new("RGB", image.size), 0.9)
+    shaded.paste(image.crop(box), box)
+    return shaded
+
+
+class _CropDialog(tk.Toplevel):
+    def __init__(
+        self,
+        parent: tk.Tk,
+        paths: list[Path],
+        previews: list[Image.Image],
+        source_size: tuple[int, int],
+        initial: CropBounds | None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Crop")
+        self.transient(parent)
+        self.result: CropBounds | None = None
+        self.paths = paths
+        self.previews = previews
+        self.source_size = source_size
+        self.detector_index = 0
+        width, height = source_size
+        left, top, right, bottom = initial or (0, 0, width, height)
+
+        detector_row = tk.Frame(self)
+        detector_row.pack(fill="x", padx=10, pady=(10, 5))
+        tk.Button(detector_row, text="Next detector", command=self._next_detector).pack(
+            side=tk.RIGHT
+        )
+        self.detector_label = tk.Label(detector_row, anchor="w")
+        self.detector_label.pack(side=tk.LEFT, fill="x", expand=True)
+
+        preview_width, preview_height = previews[0].size
+        self.canvas = tk.Canvas(
+            self, width=preview_width, height=preview_height, highlightthickness=0
+        )
+        self.canvas.pack(padx=10)
+        self.canvas_image = self.canvas.create_image(0, 0, anchor=tk.NW)
+
+        controls = tk.LabelFrame(self, text="Crop (pixels)", padx=8, pady=4)
+        controls.pack(fill="x", padx=10, pady=(8, 4))
+        controls.columnconfigure((0, 1), weight=1)
+        self.trims: list[tk.IntVar] = []
+        for i, (name, value, size) in enumerate((
+            ("x+  Left", left, width),
+            ("x−  Right", width - right, width),
+            ("y+  Top", top, height),
+            ("y−  Bottom", height - bottom, height),
+        )):
+            trim = tk.IntVar(self, value=value)
+            self.trims.append(trim)
+            tk.Scale(
+                controls, label=name, from_=0, to=(size - 2) // 2, orient=tk.HORIZONTAL,
+                variable=trim,
+            ).grid(row=i // 2, column=i % 2, sticky="ew", padx=4)
+
+        self.crop_label = tk.Label(self)
+        self.crop_label.pack()
+        actions = tk.Frame(self)
+        actions.pack(padx=10, pady=(5, 10))
+        for label, action in (
+            ("Apply", self._apply), ("Reset", self._reset), ("Cancel", self.destroy)
+        ):
+            tk.Button(actions, text=label, command=action, width=8).pack(side=tk.LEFT, padx=4)
+        self.bind("<Escape>", lambda _event: self.destroy())
+        for trim in self.trims:
+            trim.trace_add("write", self._redraw)
+        self._redraw()
+        self.grab_set()
+
+    def _bounds(self) -> CropBounds:
+        width, height = self.source_size
+        left, right, top, bottom = (trim.get() for trim in self.trims)
+        return left, top, width - right, height - bottom
+
+    def _redraw(self, *_change: str) -> None:
+        i = self.detector_index
+        bounds = self._bounds()
+        image = _shade_crop(self.previews[i], bounds, self.source_size)
+        self.photo = ImageTk.PhotoImage(image, master=self)
+        self.canvas.itemconfigure(self.canvas_image, image=self.photo)
+        self.detector_label.config(text=f"Detector {i + 1}/{len(self.paths)}   {self.paths[i].name}")
+        left, top, right, bottom = bounds
+        self.crop_label.config(
+            text=f"{right - left} × {bottom - top} pixels   "
+                 f"X [{left}, {right})   Y [{top}, {bottom})"
+        )
+
+    def _next_detector(self) -> None:
+        self.detector_index = (self.detector_index + 1) % len(self.previews)
+        self._redraw()
+
+    def _reset(self) -> None:
+        for trim in self.trims:
+            trim.set(0)
+
+    def _apply(self) -> None:
+        self.result = self._bounds()
+        self.destroy()
+
+
 def header() -> None:
     print("************************************************")
     print("*      SEM/BSE 3D surface reconstruction       *")
@@ -54,6 +167,7 @@ class SEMto3Dinterface:
         self.root.protocol("WM_DELETE_WINDOW", self.exit_application)
 
         self.filepaths: list[Path] = []
+        self.crop_bounds: CropBounds | None = None
         self.image_references: list[ImageTk.PhotoImage | None] = [None] * 5
         self.after_id: str | None = None
         self.worker: threading.Thread | None = None
@@ -228,6 +342,10 @@ class SEMto3Dinterface:
     def _build_detector_panel(self) -> None:
         detector_frame = tk.Frame(self.root, width=180)
         detector_frame.grid(row=0, column=1, padx=5, pady=5, sticky="ns")
+        self.crop_button = tk.Button(
+            detector_frame, text="Crop…", command=self.edit_crop, state=tk.DISABLED
+        )
+        self.crop_button.pack(pady=(0, 2), fill="x")
         self.detector_canvases: list[tk.Canvas] = []
         self.filename_labels: list[tk.Label] = []
         for index in range(5):
@@ -278,11 +396,50 @@ class SEMto3Dinterface:
             self.root.after_cancel(self.after_id)
         self.after_id = self.root.after(250, self.update_images)
 
-    def _preview(self, path: Path, width: int, height: int) -> ImageTk.PhotoImage:
+    @staticmethod
+    def _preview(
+        path: Path, width: int, height: int, *, crop_bounds: CropBounds | None = None
+    ) -> ImageTk.PhotoImage:
         with Image.open(path) as source:
             image = _prepare_preview_image(source)
             image.thumbnail((max(width, 1), max(height, 1)), Image.Resampling.LANCZOS)
+            if crop_bounds is not None:
+                image = _shade_crop(image, crop_bounds, source.size)
         return ImageTk.PhotoImage(image)
+
+    def edit_crop(self) -> None:
+        try:
+            images = _load_detector_data(self.filepaths)
+            height, width = images[0].shape
+            if width < 2:
+                raise ValueError("Detector images must be at least two pixels wide to crop")
+            size = (
+                max(1, min(720, self.root.winfo_screenwidth() - 40)),
+                max(1, min(480, self.root.winfo_screenheight() - 270)),
+            )
+            previews = []
+            for pixels in images:
+                image = _prepare_preview_image(Image.fromarray(pixels.astype(np.float32)))
+                image.thumbnail(size, Image.Resampling.LANCZOS)
+                previews.append(image)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Crop unavailable", str(exc))
+            return
+
+        dialog = _CropDialog(self.root, self.filepaths, previews, (width, height), self.crop_bounds)
+        self.root.wait_window(dialog)
+        if dialog.result is None:
+            return
+        left, top, right, bottom = dialog.result
+        if dialog.result == (0, 0, width, height):
+            self.crop_bounds = None
+            self.information.config(text="Using the full detector area.")
+        else:
+            self.crop_bounds = dialog.result
+            self.information.config(
+                text=f"Shared crop applied. {right - left} × {bottom - top} pixels."
+            )
+        self.update_images()
 
     def update_images(self) -> None:
         self.after_id = None
@@ -295,7 +452,9 @@ class SEMto3Dinterface:
             width = max(canvas.winfo_width() - 6, 1)
             height = max(canvas.winfo_height() - 6, 1)
             try:
-                photo = self._preview(self.filepaths[index], width, height)
+                photo = self._preview(
+                    self.filepaths[index], width, height, crop_bounds=self.crop_bounds
+                )
             except (OSError, ValueError) as exc:
                 self.image_references[index] = None
                 canvas.create_text(width // 2, height // 2, text="Preview unavailable")
@@ -316,6 +475,7 @@ class SEMto3Dinterface:
         if not selected:
             return
         self.filepaths = [Path(path) for path in selected[:5]]
+        self.crop_bounds = None
         self.output_directory.set(str(self.filepaths[0].parent))
         self.output_directory_label.config(
             text=self._short_path(self.filepaths[0].parent)
@@ -324,6 +484,7 @@ class SEMto3Dinterface:
         valid = 3 <= count <= 5
         self.run_button.config(state=tk.NORMAL if valid else tk.DISABLED)
         self.reshuffle_button.config(state=tk.NORMAL if valid else tk.DISABLED)
+        self.crop_button.config(state=tk.NORMAL if valid else tk.DISABLED)
         self.information.config(
             text=(
                 f"Loaded {count} detector images."
@@ -408,12 +569,14 @@ class SEMto3Dinterface:
             "pixelsize": pixel_size,
             "z_scaling_factor_per_pixel": z_scale,
             "output_dir": Path(self.output_directory.get()),
+            "crop_bounds": self.crop_bounds,
         }
 
     def _set_running(self, running: bool) -> None:
         state = tk.DISABLED if running else tk.NORMAL
         self.upload_button.config(state=state)
         self.reshuffle_button.config(state=state)
+        self.crop_button.config(state=state)
         self.run_button.config(state=state)
         self.exit_button.config(state=state)
 

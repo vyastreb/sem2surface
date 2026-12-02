@@ -2,6 +2,7 @@ from io import StringIO
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from sem2surface import (
     _find_sem_data_rows,
@@ -96,3 +97,43 @@ def test_footer_detection_ignores_isolated_bright_specimen_line():
     image[75] = 255
 
     assert _find_sem_data_rows(image) == image.shape[0]
+
+
+def test_shared_crop_matches_precropped_detector_files(tmp_path):
+    rng = np.random.default_rng(42)
+    crop_bounds = (11, 7, 49, 44)
+    left, top, right, bottom = crop_bounds
+    originals = []
+    cropped = []
+    for detector in range(3):
+        image = rng.integers(10_000, 40_000, size=(72, 60), dtype=np.uint16)
+        footer = 53 + detector
+        image[footer] = 65_535
+        image[footer + 1:] = 0
+        original_path = tmp_path / f"original_{detector}.tif"
+        cropped_path = tmp_path / f"cropped_{detector}.tif"
+        Image.fromarray(image).save(original_path)
+        Image.fromarray(image[top:bottom, left:right]).save(cropped_path)
+        originals.append(original_path)
+        cropped.append(cropped_path)
+
+    log = StringIO()
+    _, x, y, z, _ = construct_surface(
+        originals, crop_bounds=crop_bounds, pixelsize=1e-6,
+        output_dir=tmp_path / "shared", log_file=log,
+    )
+    _, expected_x, expected_y, expected_z, _ = construct_surface(
+        cropped, pixelsize=1e-6, output_dir=tmp_path / "precropped",
+    )
+
+    assert z.shape == (right - left, bottom - top)
+    np.testing.assert_array_equal(x, expected_x)
+    np.testing.assert_array_equal(y, expected_y)
+    np.testing.assert_array_equal(z, expected_z)
+    assert "SEM data rows retained: 53" in log.getvalue()
+    assert "Shared crop (left, top, right, bottom): 11, 7, 49, 44" in log.getvalue()
+    with pytest.raises(ValueError, match="within the common 60 × 53 detector data"):
+        construct_surface(
+            originals, crop_bounds=(0, 0, 60, 54), pixelsize=1e-6,
+            output_dir=tmp_path / "invalid",
+        )

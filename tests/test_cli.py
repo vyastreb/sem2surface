@@ -16,3 +16,12 @@ def test_cli_requires_three_images(capsys):
         main(["one.tif", "two.tif"])
     assert raised.value.code == 2
     assert "at least three" in capsys.readouterr().err
+
+
+def test_cli_passes_crop_bounds_to_reconstruction(monkeypatch):
+    def reconstruct(_paths, **options):
+        assert options["crop_bounds"] == (10, 20, 100, 200)
+        return "surface.png", None, None, None, ""
+
+    monkeypatch.setattr("sem2surface.construct_surface", reconstruct)
+    assert main(["a.tif", "b.tif", "c.tif", "--crop", "10", "20", "100", "200"]) == 0

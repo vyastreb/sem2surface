@@ -84,6 +84,11 @@ choose an output directory, and start the reconstruction. TIFF, PNG, JPEG, and
 BMP images are supported. The work runs in the background so the window remains
 responsive.
 
+Use **Crop…** to trim the left, right, top, and bottom edges with the
+`x+`, `x−`, `y+`, and `y−` sliders. **Next detector** shows the same crop
+on each image. **Apply** uses the crop for reconstruction, **Reset** restores
+the full area in the editor, and **Cancel** discards your edits.
+
 The GUI intentionally provides only the FFT reconstruction. Atomic-number
 correction and direct profile integration have been removed.
 
@@ -106,6 +111,11 @@ sem2surface detector_A.png detector_B.png detector_C.png \
   --pixel-size-um 0.325521 \
   --curvature none
 ```
+
+Use `--crop LEFT TOP RIGHT BOTTOM` to apply the same crop to every detector.
+Coordinates are zero-based pixels after SEM footer removal, with the right and
+bottom edges excluded. The Python API accepts the same coordinates as
+`crop_bounds=(left, top, right, bottom)`.
 
 Run `sem2surface --help` for the complete list of options. VTK output requires
 the optional `vtk` installation described above.

@@ -21,6 +21,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="pixel size in micrometres; by default it is read from the first TIFF",
     )
     parser.add_argument(
+        "--crop",
+        type=int,
+        nargs=4,
+        metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
+        help="shared crop in zero-based pixels after footer removal (right and bottom exclusive)",
+    )
+    parser.add_argument(
         "--z-scale",
         type=float,
         default=2.1727243e2,
@@ -92,6 +99,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         pixelsize=pixelsize,
         z_scaling_factor_per_pixel=args.z_scale,
         output_dir=args.output_dir,
+        crop_bounds=tuple(args.crop) if args.crop is not None else None,
     )
     print(f"Reconstruction image: {image_name}")
     if warning:

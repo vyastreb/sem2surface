@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as _datetime
+import operator
 import re
 import warnings
 from pathlib import Path
@@ -26,6 +27,7 @@ from skimage.transform import radon
 __version__ = "0.2.2"
 DEFAULT_PIXEL_SIZE = 1e-6
 _PIXEL_WIDTH_TAGS = ("PixelWidth=", "Image Pixel Size =")
+CropBounds = tuple[int, int, int, int]
 
 plt.rcParams["font.family"] = "serif"
 
@@ -304,6 +306,31 @@ def _find_sem_data_rows(image: np.ndarray) -> int:
     return rows
 
 
+def _load_detector_data(
+    paths: Sequence[Path], log_file: IO[str] | None = None
+) -> list[np.ndarray]:
+    """Load detector data above the earliest annotation footer."""
+    images = [_read_image(path) for path in paths]
+    widths = {image.shape[1] for image in images}
+    if len(widths) != 1:
+        raise ValueError("All detector images must have the same width")
+
+    crop_rows = [_find_sem_data_rows(image) for image in images]
+    data_rows = min(crop_rows)
+    if data_rows < 2:
+        raise ValueError("Automatic footer detection left too little image data")
+    if log_file is not None:
+        for path, image, rows in zip(paths, images, crop_rows):
+            if rows < image.shape[0]:
+                log(
+                    log_file,
+                    f"SEM annotation footer detected in {path.name}: "
+                    f"removed {image.shape[0] - rows} rows",
+                )
+        log(log_file, f"SEM data rows retained: {data_rows}")
+    return [image[:data_rows] for image in images]
+
+
 def _plot_image_decomposition(
     imgs: np.ndarray,
     intensity: np.ndarray,
@@ -485,11 +512,14 @@ def construct_surface(
     z_scaling_factor_per_pixel: float = 1.0,
     output_dir: str | Path = ".",
     log_file: IO[str] | None = None,
+    crop_bounds: CropBounds | None = None,
 ) -> tuple[str, np.ndarray, np.ndarray, np.ndarray, str]:
     """Reconstruct a surface from three or more detector images.
 
     Pixel size and curvature radii are expressed in metres. Returned X, Y and Z
-    arrays are expressed in micrometres.
+    arrays are expressed in micrometres. Optional crop bounds are zero-based
+    (left, top, right, bottom) pixel coordinates in the common detector data
+    above the footer. The right and bottom bounds are exclusive.
     """
     paths = [Path(name).expanduser() for name in img_names]
     if len(paths) < 3:
@@ -535,6 +565,7 @@ def construct_surface(
             z_scaling_factor_per_pixel=float(z_scaling_factor_per_pixel),
             output_directory=output_directory,
             log_file=log_file,
+            crop_bounds=crop_bounds,
         )
     finally:
         if owns_log:
@@ -558,6 +589,7 @@ def _construct_surface(
     z_scaling_factor_per_pixel: float,
     output_directory: Path,
     log_file: IO[str],
+    crop_bounds: CropBounds | None,
 ) -> tuple[str, np.ndarray, np.ndarray, np.ndarray, str]:
     log(log_file, f"All output is saved in {output_directory.resolve()}")
     log(log_file, "Parameters:")
@@ -575,28 +607,30 @@ def _construct_surface(
     for path in paths:
         log(log_file, f"    / {path.name}")
 
-    images = [_read_image(path) for path in paths]
-    widths = {image.shape[1] for image in images}
-    if len(widths) != 1:
-        raise ValueError("All detector images must have the same width")
-
-    # Detect each footer independently, then apply the smallest common crop so
-    # all detector images retain identical dimensions.
-    crop_rows = [_find_sem_data_rows(image) for image in images]
-    for path, image, crop in zip(paths, images, crop_rows):
-        if crop < image.shape[0]:
-            log(
-                log_file,
-                f"SEM annotation footer detected in {path.name}: "
-                f"removed {image.shape[0] - crop} rows",
+    images = _load_detector_data(paths, log_file)
+    if crop_bounds is not None:
+        try:
+            left, top, right, bottom = map(operator.index, crop_bounds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Crop bounds must be four integers (left, top, right, bottom)"
+            ) from exc
+        rows, columns = images[0].shape
+        if not (
+            0 <= left <= right - 2 and right <= columns
+            and 0 <= top <= bottom - 2 and bottom <= rows
+        ):
+            raise ValueError(
+                f"Crop must retain at least 2 × 2 pixels within the common "
+                f"{columns} × {rows} detector data after footer removal"
             )
-    cut_y = min(crop_rows)
-    if cut_y < 2:
-        raise ValueError("Automatic footer detection left too little image data")
-    log(log_file, f"SEM data rows retained: {cut_y}")
-    image_stack = np.stack(
-        [np.nan_to_num(image[:cut_y, :], copy=False) for image in images], axis=0
-    )
+        images = [image[top:bottom, left:right] for image in images]
+        log(
+            log_file,
+            f"Shared crop (left, top, right, bottom): {left}, {top}, {right}, {bottom} "
+            f"(right and bottom exclusive; {right - left} × {bottom - top} pixels)",
+        )
+    image_stack = np.stack([np.nan_to_num(image, copy=False) for image in images], axis=0)
 
     if gaussian_filter_enabled and sigma > 0:
         image_stack = gaussian_filter(image_stack, sigma=(0, sigma, sigma))
