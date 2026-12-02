@@ -34,6 +34,7 @@ venv/
 /examples/Vickers_imprint/Test/
 /examples/Vickers_imprint_scaling_2/
 /examples/Vickers_imprint_scaling_3/
+/examples/Crop_and_Saturated_Worn_surface/
 /gui_change.png
 /img/explication.svg
 /img/explication_vertical.jpg
