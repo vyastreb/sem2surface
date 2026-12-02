@@ -4,17 +4,17 @@
 [![License: BSD 3-Clause](https://img.shields.io/pypi/l/sem2surface.svg)](https://github.com/vyastreb/sem2surface/blob/master/LICENSE)
 
 `sem2surface` reconstructs a three-dimensional surface from three to five
-multi-detector SEM/BSE images. It extracts two normalized principal images,
-identifies their orientation with a Radon transform, and integrates the resulting
-gradients using the Frankot-Chellappa FFT method.
+SEM/BSE detector images using FFT-based slope integration. It can estimate
+slope directions from principal images using Radon orientation or slope
+consistency, or recover slopes directly from a calibrated detector response.
 
 <!-- PyPI cannot resolve repository-relative images. Keep this absolute URL. -->
 ![3D surface reconstruction from multi-detector SEM images](https://raw.githubusercontent.com/vyastreb/sem2surface/master/img/explication.jpg)
 
-The reconstruction can be used qualitatively with an arbitrary vertical scale.
-Quantitative measurements require a calibrated Z scaling factor for the imaging
-configuration. The included Vickers-indentation example demonstrates that
-calibration procedure.
+Qualitative reconstructions can use an arbitrary vertical scale. Quantitative
+heights require a Z scaling factor appropriate to the reconstruction or a
+detector-response calibration from matching acquisition settings. The desktop
+application can fit that response from a Vickers imprint and a nearby flat patch.
 
 ## Installation
 
@@ -23,6 +23,8 @@ Python 3.10 or newer is required. Install `sem2surface` from PyPI with:
 ```bash
 pip install sem2surface
 ```
+
+To upgrade an existing installation, run `python -m pip install --upgrade sem2surface`.
 
 If several Python installations are present, use the interpreter explicitly:
 
@@ -82,12 +84,14 @@ sem2surface-gui
 Select three to five detector images, confirm the pixel size and scaling factor,
 choose an output directory, and start the reconstruction. TIFF, PNG, JPEG, and
 BMP images are supported. The work runs in the background so the window remains
-responsive.
+responsive. The Reconstruction tab displays the height map in the same
+orientation as the SEM images.
 
 Use **Crop…** to trim the left, right, top, and bottom edges with the
 `x+`, `x−`, `y+`, and `y−` sliders. **Next detector** shows the same crop
 on each image. **Apply** uses the crop for reconstruction, **Reset** restores
-the full area in the editor, and **Cancel** discards your edits.
+the full area in the editor, and **Cancel** discards your edits. The three
+detector previews and **Signal coverage** enlarge the active crop.
 
 **Signal interpolation** fills small interior gaps before reconstruction.
 Enable **Fill small interior gaps** and set the signal floor in the original
@@ -100,31 +104,24 @@ skipped pixels by detector.
 
 Enable **Leave unresolved gaps blank** for a partial reconstruction. Only
 pixels with usable readings from every detector enter the fit and the masked
-FFT integration. The result uses one connected region, anchored to the
-zero-height patch when one is selected. Grey areas in the preview have no
-height estimate. CSV and NPZ export these heights as NaN, and VTK blanks
-them. The FFT cutoff is set to 0% in this mode. Small-gap interpolation
-and Gaussian smoothing remain available.
+FFT integration. The result uses one connected region. Grey areas in the
+preview have no height estimate. CSV and NPZ export these heights as NaN,
+and VTK blanks them.
 
 Open **Signal coverage** to check the current crop before running. Switch
 detectors with the dropdown and use **Overlay all detectors** to see where
 any detector is missing signal. The summary shows the fraction measured by
 every detector and, when interpolation is on, the expected fraction after
-filling. **Measure** gives the length of a line you draw in the image.
-Use **Select crop** to drag a shared reconstruction rectangle. To set the
-height origin, draw a **Zero-height patch** inside that rectangle. The
-median reconstructed height of its fully measured pixels is set to zero.
+filling.
 
-Choose **Flat reference strip** and mark a known flat, unworn region inside
-the crop. Its measured slopes determine a spatial drift correction applied
+Drag over a known flat, unworn region to mark the **Flat reference strip**.
+Its measured slopes determine a spatial drift correction applied
 before integration. **Remove average slope** is on by default and levels
 the final height map by subtracting a plane fitted to the measured heights
 in the strip. Clear the checkbox to keep the residual inclination while
-correcting spatial drift. The reconstruction uses free edges and keeps
-unresolved gaps blank. The **Drift comparison** tab shows the effect of
-these corrections on a common height scale. If there is no separate
-zero-height patch, the flat strip sets the height origin. Automatic
-curvature removal is skipped in this mode.
+correcting spatial drift. The reconstruction uses free edges, keeps
+unresolved gaps blank, and sets the height origin from the flat strip.
+Automatic curvature removal is skipped in this mode.
 
 **Load calibration…**, below the Z scale field, uses the calibrated detector
 response for slope orientation and height scaling. The active mode is shown
@@ -156,9 +153,6 @@ estimated. These estimates are orange in the surface preview and flagged in
 NPZ, CSV and VTK exports. Other gaps stay blank. The check compares with
 the all-detector reconstruction on the intact patches, so it measures
 consistency within the dataset.
-
-The GUI intentionally provides only the FFT reconstruction. Atomic-number
-correction and direct profile integration have been removed.
 
 ## Command line
 
@@ -296,7 +290,22 @@ python examples/Surface_1/test_without_gui.py
 <!-- PyPI cannot resolve repository-relative images. Keep this absolute URL. -->
 ![Reconstruction of the indented surface](https://raw.githubusercontent.com/vyastreb/sem2surface/master/img/indent_superposition.jpg)
 
-## Changes in 0.2.2
+## Release notes
+
+### 0.3.0
+
+- Added interactive cropping shared across detector images, larger previews of
+  the active crop, and a height map oriented like the SEM images.
+- Added signal coverage, optional interpolation of small detector gaps, and
+  masked reconstruction that leaves unresolved areas blank.
+- Added slope consistency to estimate directions from the measured slopes,
+  with a height-sign control and user-supplied Z scale.
+- Added detector-response fitting from a Vickers imprint, with a default 136°
+  opposite-face angle and a custom-angle option.
+- Added a flat reference strip for spatial drift correction and default
+  removal of the final surface tilt.
+
+### 0.2.2
 
 - Replaced the historical hard-coded footer threshold with bit-depth-independent
   SEM annotation-band detection.
@@ -319,43 +328,48 @@ python -m build
 python -m twine check dist/*
 ```
 
-Continuous integration tests Python 3.10 and 3.13 on Linux, Windows, and macOS,
-and verifies both the source distribution and universal wheel.
-
 ### Maintainer release checklist
 
 Use a clean virtual environment and update the version in both
-`pyproject.toml` and `src/sem2surface.py`. PyPI does not allow an uploaded file
-or release version to be replaced.
+`pyproject.toml` and `src/sem2surface.py`. Review the changes and run the test
+suite.
 
 ```bash
 python -m pytest -q
-python -m build
-python -m twine check dist/*
 ```
 
-For a first trial, create a separate account and API token on
-[TestPyPI](https://test.pypi.org/), then upload only the files for the new
-version:
+Commit the release changes, tag that commit, and push the commit and tag to
+GitHub. Build the final artifacts from the tagged source.
 
 ```bash
-python -m twine upload --repository testpypi dist/sem2surface-0.2.2*
+git tag -a v0.3.0 -m "Release sem2surface 0.3.0"
+python -m build --outdir dist
+python -m twine check dist/sem2surface-0.3.0-py3-none-any.whl dist/sem2surface-0.3.0.tar.gz
+```
+
+Install the wheel in a fresh virtual environment and check
+`sem2surface --version` before publishing. For an optional TestPyPI trial,
+use a separate account and API token. Upload the two files for this version.
+
+```bash
+python -m twine upload --repository testpypi \
+  dist/sem2surface-0.3.0-py3-none-any.whl dist/sem2surface-0.3.0.tar.gz
 ```
 
 When prompted, use `__token__` as the username and the complete TestPyPI token,
-including its `pypi-` prefix, as the password. Test the uploaded wheel in a new
-environment without resolving dependencies from TestPyPI:
+including its `pypi-` prefix, as the password. Install the runtime dependencies
+from PyPI before testing the wheel from TestPyPI.
 
 ```bash
-python -m pip install --index-url https://test.pypi.org/simple/ --no-deps sem2surface==0.2.2
+python -m pip install --index-url https://test.pypi.org/simple/ --no-deps sem2surface==0.3.0
 sem2surface --version
 ```
 
-For the real release, create a PyPI account and API token at
-[pypi.org](https://pypi.org/), then run:
+For the production release, authenticate with your PyPI token and upload
+the verified artifacts. PyPI does not allow an uploaded file to be replaced.
 
 ```bash
-python -m twine upload dist/sem2surface-0.2.2*
+python -m twine upload dist/sem2surface-0.3.0-py3-none-any.whl dist/sem2surface-0.3.0.tar.gz
 ```
 
 PyPI and TestPyPI use separate accounts and tokens. Never commit a token or put

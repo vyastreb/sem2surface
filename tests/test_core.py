@@ -348,6 +348,40 @@ def test_flat_reference_levels_measured_heights_by_default(tmp_path):
     np.testing.assert_allclose(np.diff(removed[30, :], axis=0), slopes[1], atol=1e-11)
 
 
+def test_sem_preview_uses_detector_orientation_without_rotating_exported_coordinates(
+    tmp_path, monkeypatch,
+):
+    from matplotlib.axes import Axes
+
+    images_shown = []
+    imshow = Axes.imshow
+
+    def capture(axis, data, *args, **kwargs):
+        images_shown.append((np.asarray(data), kwargs))
+        return imshow(axis, data, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "imshow", capture)
+    row, col = np.indices((21, 33))
+    paths = [tmp_path / f"detector_{i}.tif" for i in range(3)]
+    for i, path in enumerate(paths):
+        detector = 1000 + (i + 2) * row + (3 - i) * col + (row * col) % (36 + 5 * i)
+        Image.fromarray(detector.astype(np.uint16)).save(path)
+
+    _, x, y, z, _ = construct_surface(
+        paths, pixelsize=1e-6, save_file_type="npz", sem_image_orientation=True, output_dir=tmp_path,
+    )
+
+    assert z.shape == x.shape == y.shape == (33, 21)
+    expected = np.rot90(z, k=-1)
+    assert np.ptp(expected) > 0
+    for preview, options in images_shown:
+        np.testing.assert_array_equal(preview, expected)
+        assert options["origin"] == "upper"
+    assert images_shown[0][1]["extent"] == (0, 32, 20, 0)
+    with np.load(tmp_path / "Surface.npz") as exported:
+        np.testing.assert_array_equal(exported["Z"], z)
+
+
 def test_calibrated_reconstruction_labels_validated_gaps_and_keeps_open_gaps_blank(tmp_path):
     row, col = np.indices((72, 81))
     phase = 2 * np.pi * row / 12

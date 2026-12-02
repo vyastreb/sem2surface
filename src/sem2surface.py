@@ -34,7 +34,7 @@ from skimage.registration import phase_cross_correlation
 from skimage.transform import radon
 
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 DEFAULT_PIXEL_SIZE = 1e-6
 DEFAULT_SIGNAL_FLOOR = 0.0
 DEFAULT_MAX_GAP_AREA = 64
@@ -1200,6 +1200,7 @@ def construct_surface(
     detector_calibration: str | Path | None = None,
     orientation: str = "radon",
     flip_height: bool = False,
+    sem_image_orientation: bool = False,
 ) -> tuple[str, np.ndarray, np.ndarray, np.ndarray, str]:
     """Reconstruct a surface from three or more detector images.
 
@@ -1220,6 +1221,8 @@ def construct_surface(
     and checks model-assisted gap estimates against intact patches.
     Without a profile, `orientation="consistent"` minimizes slope curl and
     uses free edges. `flip_height` resolves its global sign ambiguity.
+    `sem_image_orientation` draws the PNG previews with detector columns
+    increasing rightward and rows increasing downward.
     """
     paths = [Path(name).expanduser() for name in img_names]
     if len(paths) < 3:
@@ -1299,6 +1302,7 @@ def construct_surface(
             ),
             orientation=orientation,
             flip_height=flip_height,
+            sem_image_orientation=sem_image_orientation,
         )
     finally:
         if owns_log:
@@ -1333,6 +1337,7 @@ def _construct_surface(
     detector_calibration: Path | None,
     orientation: str,
     flip_height: bool,
+    sem_image_orientation: bool,
 ) -> tuple[str, np.ndarray, np.ndarray, np.ndarray, str]:
     log(log_file, f"All output is saved in {output_directory.resolve()}")
     log(log_file, "Parameters:")
@@ -1631,6 +1636,8 @@ def _construct_surface(
         _save_drift_comparison(filename, drift_comparison, flat_slice)
         log(log_file, f"Flat reference comparison saved to {filename}")
 
+    sem_view = z
+    sem_assisted = assisted
     z = np.rot90(z)
     if assisted is not None:
         assisted = np.rot90(assisted)
@@ -1640,17 +1647,24 @@ def _construct_surface(
     X, Y = np.meshgrid(x, y)
 
     figure, axis = plt.subplots(figsize=(8, 10))
-    extent = [x[-1] if x.size else 0, 0, 0, y[-1] if y.size else 0]
+    if sem_image_orientation:
+        view, view_assisted = sem_view, sem_assisted
+        extent = (0, (columns - 1) * pixel_um, (rows - 1) * pixel_um, 0)
+        axis.set_xlabel("x (micrometres)")
+        axis.set_ylabel("y (micrometres)")
+    else:
+        view, view_assisted = z, assisted
+        extent = (x[-1], 0, 0, y[-1])
+        axis.set_xlabel("y (micrometres)")
+        axis.set_ylabel("x (micrometres)")
     shown = axis.imshow(
-        z, extent=extent, interpolation="none",
+        view, extent=extent, origin="upper", interpolation="none",
         cmap=plt.get_cmap().with_extremes(bad="#dcdcdc") if partial else None,
     )
-    axis.set_xlabel("y (micrometres)")
-    axis.set_ylabel("x (micrometres)")
     title = "Partial reconstruction (grey = no estimate)" if partial else "Reconstructed surface"
-    if assisted is not None and assisted.any():
+    if view_assisted is not None and view_assisted.any():
         axis.imshow(
-            np.ma.masked_where(~assisted, assisted.astype(float)), extent=extent,
+            np.ma.masked_where(~view_assisted, view_assisted.astype(float)), extent=extent, origin="upper",
             cmap=ListedColormap(["#f08829"]), alpha=0.55, interpolation="none",
         )
         title += "\nOrange = model-assisted"
@@ -1667,8 +1681,8 @@ def _construct_surface(
     plt.close(figure)
     log(log_file, f"FFT-reconstructed surface saved to {surface_image}")
 
-    figure, axis = plt.subplots(figsize=(8, 8 * z.shape[0] / z.shape[1]))
-    axis.imshow(z, cmap=plt.get_cmap("gray").with_extremes(bad="#dcdcdc"))
+    figure, axis = plt.subplots(figsize=(8, 8 * view.shape[0] / view.shape[1]))
+    axis.imshow(view, origin="upper", cmap=plt.get_cmap("gray").with_extremes(bad="#dcdcdc"))
     axis.set_axis_off()
     axis.set_aspect("auto")
     figure.subplots_adjust(left=0, right=1, top=1, bottom=0)

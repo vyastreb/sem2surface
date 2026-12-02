@@ -1,5 +1,6 @@
 import pytest
 
+from sem2surface import __version__
 from sem2surface_cli import build_parser, main
 
 
@@ -8,7 +9,7 @@ def test_cli_exposes_version(capsys):
     with pytest.raises(SystemExit) as raised:
         parser.parse_args(["--version"])
     assert raised.value.code == 0
-    assert "0.2.2" in capsys.readouterr().out
+    assert capsys.readouterr().out.strip() == f"sem2surface {__version__}"
 
 
 def test_cli_requires_three_images(capsys):
