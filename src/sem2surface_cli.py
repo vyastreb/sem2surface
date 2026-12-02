@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 from typing import Sequence
 
+from sem2surface import DEFAULT_MAX_GAP_AREA, DEFAULT_SIGNAL_FLOOR
 from sem2surface import __version__ as VERSION
 
 
@@ -26,6 +27,37 @@ def build_parser() -> argparse.ArgumentParser:
         nargs=4,
         metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
         help="shared crop in zero-based pixels after footer removal (right and bottom exclusive)",
+    )
+    parser.add_argument(
+        "--interpolate-missing", action="store_true", help="fill small interior signal gaps"
+    )
+    parser.add_argument(
+        "--mask-missing", action="store_true", help="leave unresolved gaps blank in the surface"
+    )
+    parser.add_argument(
+        "--flat-reference", type=int, nargs=4, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
+        help="flat strip used to estimate drift in the recovered slopes",
+    )
+    parser.add_argument(
+        "--keep-average-slope", action="store_true", help="skip leveling against the flat reference"
+    )
+    parser.add_argument(
+        "--detector-calibration", type=Path, help="detector response JSON for calibrated gap estimates"
+    )
+    parser.add_argument(
+        "--orientation", choices=("radon", "consistent"), default="radon",
+        help="orientation without a profile (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--flip-height", action="store_true", help="reverse the height sign with consistent orientation"
+    )
+    parser.add_argument(
+        "--signal-floor", type=float, default=DEFAULT_SIGNAL_FLOOR,
+        help="intensity at or below which samples are missing (default: %(default)g)",
+    )
+    parser.add_argument(
+        "--max-gap-area", type=int, default=DEFAULT_MAX_GAP_AREA, metavar="PIXELS",
+        help="largest interior gap to fill, in pixels (default: %(default)s)",
     )
     parser.add_argument(
         "--z-scale",
@@ -80,6 +112,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--pixel-size-um must be positive")
     if args.curvature == "manual" and (args.rx is None or args.ry is None):
         parser.error("manual curvature correction requires both --rx and --ry")
+    if args.orientation == "consistent" and args.detector_calibration is not None:
+        parser.error("--orientation consistent cannot be combined with --detector-calibration")
+    if args.flip_height and args.orientation != "consistent":
+        parser.error("--flip-height requires --orientation consistent")
 
     from sem2surface import construct_surface
 
@@ -100,6 +136,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         z_scaling_factor_per_pixel=args.z_scale,
         output_dir=args.output_dir,
         crop_bounds=tuple(args.crop) if args.crop is not None else None,
+        interpolate_missing=args.interpolate_missing,
+        signal_floor=args.signal_floor,
+        max_gap_area=args.max_gap_area,
+        mask_missing=args.mask_missing,
+        flat_reference_bounds=tuple(args.flat_reference) if args.flat_reference is not None else None,
+        remove_average_slope=not args.keep_average_slope,
+        detector_calibration=args.detector_calibration,
+        orientation=args.orientation,
+        flip_height=args.flip_height,
     )
     print(f"Reconstruction image: {image_name}")
     if warning:

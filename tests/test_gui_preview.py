@@ -1,9 +1,16 @@
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 from PIL import Image
 
-from sem2surface_gui import SEMto3Dinterface, _prepare_preview_image, _shade_crop
+from sem2surface_gui import (
+    SEMto3Dinterface,
+    _SignalCoverage,
+    _VickersDialog,
+    _prepare_preview_image,
+    _shade_crop,
+)
 
 
 def test_prepare_preview_image_scales_16_bit_sem_data():
@@ -54,3 +61,31 @@ def test_reconstruction_preview_is_unshaded_with_an_active_crop(tmp_path, monkey
     ui.display_reconstruction(path)
 
     np.testing.assert_array_equal(ui.result_canvas.image, source)
+
+
+def test_coverage_measurement_uses_native_pixels_and_physical_calibration():
+    coverage = _SignalCoverage.__new__(_SignalCoverage)
+    coverage.view = (10, 20, 210, 120)
+    coverage.images = np.empty((3, 300, 600))
+    coverage.measurement = tuple(
+        coverage._image_point(SimpleNamespace(x=x, y=y)) for x, y in ((30, 40), (70, 70))
+    )
+    coverage.app = SimpleNamespace(_pixel_size=lambda: 0.5e-6)
+    coverage.mode = Mock()
+    coverage.mode.get.return_value = "measure"
+    coverage.status = Mock()
+
+    coverage.show_measurement()
+
+    coverage.status.config.assert_called_once_with(text="Length: 75.00 µm (150.00 px)")
+
+
+def test_vickers_zoom_preserves_original_detector_coordinates():
+    dialog = _VickersDialog.__new__(_VickersDialog)
+    dialog.bounds = (230, 400, 390, 525)
+    dialog.view = (30, 20, 640, 500)
+
+    x, y = dialog._canvas_point((274, 453))
+
+    assert (x, y) == (206, 232)
+    assert dialog._image_point(SimpleNamespace(x=x, y=y)) == (274, 453)

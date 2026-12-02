@@ -17,9 +17,51 @@ venv/
 # Outputs created when running from the repository root.
 /Gradients*.png
 /Images_decomposition*.png
+/Interpolation_mask*.png
 /RadonTransformRMS*.pdf
 /Surface*.csv
 /Surface*.npz
 /Surface*.png
 /Surface*.vts
 /log*.log
+
+# Local research data and drafts.
+/Backup_before_december_refactoring/
+/Demonstration/
+/TODO.md
+/example2/
+/examples/EvaHeripre_Sept2026/
+/examples/Vickers_imprint/Test/
+/examples/Vickers_imprint_scaling_2/
+/examples/Vickers_imprint_scaling_3/
+/gui_change.png
+/img/explication.svg
+/img/explication_vertical.jpg
+/img/explication_vertical.svg
+/img/explication_vertical.svg.2025_03_28_10_10_29.0.svg
+/img/superposition.svg
+
+# Legacy research files in Tests. Keep new Python tests trackable in tests.
+/Tests/*.dat
+/Tests/*.jpg
+/Tests/*.log
+/Tests/*.npz
+/Tests/*.pdf
+/Tests/*.png
+/Tests/*.tif
+/Tests/PCA_MultiDetector_Reconstructor_3Dsurface.py
+/Tests/README_original.md
+/Tests/Reconstruct3Dsurface.py
+/Tests/SEM_BSE_MultiDetector3DSurfaceReconstructor.py
+/Tests/reconstruction_test.py
+
+# Local runs and inputs in src.
+/src/.tmp.vy.swp
+/src/BSE X=6, Y=0 mode A_001, HFW=500.tif
+/src/BSE X=6, Y=0 mode B_001, HFW=500_002.tif
+/src/BSE X=6, Y=0 mode C_001, HFW=500um_005.tif
+/src/Interpolation_mask*.png
+/src/Surface.vts
+/src/Surface_BW_FFT.png
+/src/Surface_FFT.png
+/src/log.log

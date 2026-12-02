@@ -2,20 +2,38 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import threading
 import tkinter as tk
+from math import ceil, floor, hypot
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 from PIL import Image, ImageTk
 
-from sem2surface import CropBounds, _load_detector_data, construct_surface, get_pixel_width
+from sem2surface import (
+    DEFAULT_MAX_GAP_AREA,
+    DEFAULT_SIGNAL_FLOOR,
+    DEFAULT_VICKERS_FACE_ANGLE,
+    CropBounds,
+    _interpolatable_pixels,
+    _load_detector_data,
+    _missing_signal,
+    _read_detector_calibration,
+    _register_detector,
+    construct_surface,
+    fit_vickers_calibration,
+    get_pixel_width,
+)
 
 
 DEFAULT_Z_SCALE = 2.1727243e2
 DEFAULT_GAUSSIAN_SIGMA = 1.0
+RADON_ORIENTATION = "Radon orientation"
+CONSISTENT_ORIENTATION = "Slope consistency"
+CALIBRATED_RESPONSE = "Calibrated response"
 
 
 def _prepare_preview_image(source: Image.Image) -> Image.Image:
@@ -36,6 +54,12 @@ def _prepare_preview_image(source: Image.Image) -> Image.Image:
                 preview[finite] = np.clip(scaled, 0, 255).astype(np.uint8)
         return Image.fromarray(preview, mode="L").convert("RGB")
     return source.convert("RGB")
+
+
+def _detector_preview(pixels: np.ndarray, size: tuple[int, int]) -> Image.Image:
+    preview = _prepare_preview_image(Image.fromarray(pixels.astype(np.float32)))
+    preview.thumbnail(size, Image.Resampling.LANCZOS)
+    return preview
 
 
 def _shade_crop(
@@ -93,18 +117,19 @@ class _CropDialog(tk.Toplevel):
         controls.pack(fill="x", padx=10, pady=(8, 4))
         controls.columnconfigure((0, 1), weight=1)
         self.trims: list[tk.IntVar] = []
-        for i, (name, value, size) in enumerate((
-            ("x+  Left", left, width),
-            ("x−  Right", width - right, width),
-            ("y+  Top", top, height),
-            ("y−  Bottom", height - bottom, height),
-        )):
+        self.sliders: list[tk.Scale] = []
+        trims = (left, width - right, top, height - bottom)
+        sizes = (width, width, height, height)
+        for i, name in enumerate(("x+  Left", "x−  Right", "y+  Top", "y−  Bottom")):
+            value, size = trims[i], sizes[i]
             trim = tk.IntVar(self, value=value)
             self.trims.append(trim)
-            tk.Scale(
-                controls, label=name, from_=0, to=(size - 2) // 2, orient=tk.HORIZONTAL,
+            slider = tk.Scale(
+                controls, label=name, from_=0, to=size - 2 - trims[i ^ 1], orient=tk.HORIZONTAL,
                 variable=trim,
-            ).grid(row=i // 2, column=i % 2, sticky="ew", padx=4)
+            )
+            slider.grid(row=i // 2, column=i % 2, sticky="ew", padx=4)
+            self.sliders.append(slider)
 
         self.crop_label = tk.Label(self)
         self.crop_label.pack()
@@ -126,6 +151,12 @@ class _CropDialog(tk.Toplevel):
         return left, top, width - right, height - bottom
 
     def _redraw(self, *_change: str) -> None:
+        width, height = self.source_size
+        sizes = (width, width, height, height)
+        for i, slider in enumerate(self.sliders):
+            limit = sizes[i] - 2 - self.trims[i ^ 1].get()
+            if float(slider.cget("to")) != limit:
+                slider.config(to=limit)
         i = self.detector_index
         bounds = self._bounds()
         image = _shade_crop(self.previews[i], bounds, self.source_size)
@@ -151,6 +182,466 @@ class _CropDialog(tk.Toplevel):
         self.destroy()
 
 
+class _VickersDialog(tk.Toplevel):
+    def __init__(self, parent: tk.Tk, source: Image.Image, name: str) -> None:
+        super().__init__(parent)
+        self.title(f"Calibrate from Vickers · {name}")
+        self.transient(parent)
+        self.geometry("760x590")
+        self.minsize(480, 360)
+        self.source = source
+        self.full_bounds = (0, 0, *source.size)
+        self.bounds = self.full_bounds
+        self.corners: list[tuple[float, float]] = []
+        self.flat_bounds: CropBounds | None = None
+        self.result: tuple[list[tuple[float, float]], CropBounds, float] | None = None
+        self.drag_start: tuple[float, float] | None = None
+        self.zoom = tk.BooleanVar(self, value=True)
+
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill="x", padx=8, pady=5)
+        ttk.Checkbutton(toolbar, text="Zoom on drag", variable=self.zoom, command=self._instructions).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(toolbar, text="Full image", command=self._show_full).pack(side=tk.LEFT, padx=4)
+        ttk.Button(toolbar, text="Undo", command=self._undo).pack(side=tk.LEFT)
+
+        geometry = ttk.Frame(self)
+        geometry.pack(fill="x", padx=8)
+        self.face_angle = tk.StringVar(self, value=f"{DEFAULT_VICKERS_FACE_ANGLE:g}")
+        self.custom_angle = tk.BooleanVar(self, value=False)
+        ttk.Label(geometry, text="Opposite-face angle (°)").pack(side=tk.LEFT)
+        self.face_angle_entry = tk.Entry(
+            geometry, width=7, textvariable=self.face_angle, state=tk.DISABLED,
+            disabledbackground="#e5e5e5", disabledforeground="#676767",
+        )
+        self.face_angle_entry.pack(side=tk.LEFT, padx=5)
+        self.custom_angle_button = ttk.Checkbutton(
+            geometry, text="Custom angle", variable=self.custom_angle, command=self._toggle_custom_angle
+        )
+        self.custom_angle_button.pack(side=tk.LEFT)
+
+        self.status = ttk.Label(self, anchor="w", padding=(8, 2))
+        self.status.pack(fill="x")
+        self.canvas = tk.Canvas(self, highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True, padx=8)
+        self.canvas.bind("<Configure>", self._render)
+        self.canvas.bind("<ButtonPress-1>", self._start)
+        self.canvas.bind("<B1-Motion>", self._drag)
+        self.canvas.bind("<ButtonRelease-1>", self._finish)
+
+        actions = ttk.Frame(self)
+        actions.pack(fill="x", padx=8, pady=6)
+        self.fit_button = ttk.Button(actions, text="Fit calibration…", command=self._apply)
+        self.fit_button.pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=4)
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self._instructions()
+        self.grab_set()
+
+    def _instructions(self) -> None:
+        if self.zoom.get():
+            message = "Drag a box around the imprint to zoom. Include some flat surface."
+        elif len(self.corners) < 4:
+            message = f"Click corner {len(self.corners) + 1} of 4. Mark the outer tips of the diamond."
+        else:
+            message = "Drag a rectangle over flat, unworn material outside the imprint."
+            if self.flat_bounds is not None:
+                message = "Four corners and a flat patch selected."
+        self.status.config(text=message)
+        self.fit_button.config(state=tk.NORMAL if self.flat_bounds is not None else tk.DISABLED)
+
+    def _show_full(self) -> None:
+        self.bounds = self.full_bounds
+        self._render()
+
+    def _undo(self) -> None:
+        if self.flat_bounds is not None:
+            self.flat_bounds = None
+        elif self.corners:
+            self.corners.pop()
+        self._instructions()
+        self._render()
+
+    def _render(self, _event: tk.Event | None = None) -> None:
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        preview = _prepare_preview_image(self.source.crop(self.bounds))
+        scale = min(width / preview.width, height / preview.height)
+        shown = preview.resize(
+            (max(1, round(preview.width * scale)), max(1, round(preview.height * scale))),
+            Image.Resampling.NEAREST if scale >= 1 else Image.Resampling.LANCZOS,
+        )
+        x, y = (width - shown.width) / 2, (height - shown.height) / 2
+        self.view = (x, y, shown.width, shown.height)
+        self.photo = ImageTk.PhotoImage(shown, master=self)
+        self.canvas.delete("all")
+        self.canvas.create_image(x, y, anchor=tk.NW, image=self.photo)
+        for i, corner in enumerate(self.corners, start=1):
+            cx, cy = self._canvas_point(corner)
+            self.canvas.create_oval(cx - 4, cy - 4, cx + 4, cy + 4, outline="#ffcc58", width=2)
+            self.canvas.create_text(cx + 7, cy - 7, anchor=tk.SW, text=str(i), fill="#ffcc58")
+        if self.flat_bounds is not None:
+            self.canvas.create_rectangle(
+                *self._canvas_point(self.flat_bounds[:2]), *self._canvas_point(self.flat_bounds[2:]),
+                outline="#6ae9fd", width=2,
+            )
+
+    def _canvas_point(self, point: tuple[float, float]) -> tuple[float, float]:
+        x, y, width, height = self.view
+        left, top, right, bottom = self.bounds
+        return x + (point[0] - left) * width / (right - left), y + (point[1] - top) * height / (bottom - top)
+
+    def _image_point(self, event: tk.Event) -> tuple[float, float]:
+        x, y, width, height = self.view
+        left, top, right, bottom = self.bounds
+        return (
+            left + np.clip((event.x - x) / width, 0, 1) * (right - left),
+            top + np.clip((event.y - y) / height, 0, 1) * (bottom - top),
+        )
+
+    def _start(self, event: tk.Event) -> None:
+        x, y, width, height = self.view
+        if x <= event.x < x + width and y <= event.y < y + height:
+            self.drag_start = self._image_point(event)
+
+    def _drag(self, event: tk.Event) -> None:
+        if self.drag_start is not None and (self.zoom.get() or len(self.corners) == 4):
+            self.canvas.delete("selection")
+            self.canvas.create_rectangle(
+                *self._canvas_point(self.drag_start), event.x, event.y,
+                outline="#6ae9fd", width=2, tags="selection",
+            )
+
+    def _finish(self, event: tk.Event) -> None:
+        first = self.drag_start
+        self.drag_start = None
+        self.canvas.delete("selection")
+        if first is None:
+            return
+        if not self.zoom.get() and len(self.corners) < 4:
+            self.corners.append(first)
+        else:
+            last = self._image_point(event)
+            x0, x1 = sorted((first[0], last[0]))
+            y0, y1 = sorted((first[1], last[1]))
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                return
+            bounds = floor(x0), floor(y0), ceil(x1), ceil(y1)
+            if self.zoom.get():
+                self.bounds = bounds
+                self.zoom.set(False)
+            else:
+                self.flat_bounds = bounds
+        self._instructions()
+        self._render()
+
+    def _apply(self) -> None:
+        if self.flat_bounds is None:
+            return
+        try:
+            angle = float(self.face_angle.get())
+        except ValueError:
+            angle = float("nan")
+        if not 0 < angle < 180:
+            self.status.config(text="Enter an opposite-face angle between 0 and 180 degrees.")
+            self.face_angle_entry.focus_set()
+            return
+        self.result = self.corners, self.flat_bounds, angle
+        self.destroy()
+
+    def _toggle_custom_angle(self) -> None:
+        if self.custom_angle.get():
+            self.face_angle_entry.config(state=tk.NORMAL)
+            self.face_angle_entry.focus_set()
+            self.face_angle_entry.selection_range(0, tk.END)
+        else:
+            self.face_angle.set(f"{DEFAULT_VICKERS_FACE_ANGLE:g}")
+            self.face_angle_entry.config(state=tk.DISABLED)
+
+
+class _SignalCoverage(ttk.Frame):
+    def __init__(self, parent: ttk.Notebook, app: SEMto3Dinterface) -> None:
+        super().__init__(parent, padding=5)
+        self.app = app
+        self.paths: tuple[Path, ...] = ()
+        self.images: np.ndarray | None = None
+        self.previews: list[Image.Image] = []
+        self.loaded_calibration = None
+        self.mask_key = None
+        self.refresh_id: str | None = None
+        self.view: CropBounds | None = None
+        self.measurement = None
+        self.drag_start = None
+
+        detectors = ttk.Frame(self)
+        detectors.pack(fill="x")
+        self.detector = ttk.Combobox(detectors, state="readonly", width=21)
+        self.detector.pack(side=tk.LEFT, fill="x", expand=True)
+        self.detector.bind("<<ComboboxSelected>>", self.schedule_refresh)
+        self.all_detectors = tk.BooleanVar(self, value=True)
+        ttk.Checkbutton(
+            detectors, text="Overlay all detectors", variable=self.all_detectors,
+            command=self.schedule_refresh,
+        ).pack(side=tk.RIGHT, padx=(5, 0))
+
+        tools = ttk.Frame(self)
+        tools.pack(fill="x", pady=(5, 0))
+        self.mode = tk.StringVar(self, value="measure")
+        for name, mode in (("Measure", "measure"), ("Select crop", "crop"),
+                           ("Zero-height patch", "reference")):
+            ttk.Radiobutton(tools, text=name, value=mode, variable=self.mode).pack(side=tk.LEFT)
+        reference_tools = ttk.Frame(self)
+        reference_tools.pack(fill="x")
+        ttk.Radiobutton(
+            reference_tools, text="Flat reference strip", value="flat", variable=self.mode
+        ).pack(side=tk.LEFT)
+        ttk.Button(
+            reference_tools, text="Clear strip", command=lambda: self._clear_reference(flat=True)
+        ).pack(side=tk.RIGHT)
+        ttk.Button(
+            reference_tools, text="Clear patch", command=self._clear_reference
+        ).pack(side=tk.RIGHT)
+        self.remove_average_slope = tk.BooleanVar(self, value=True)
+        ttk.Checkbutton(
+            self, text="Remove average slope", variable=self.remove_average_slope
+        ).pack(anchor="w")
+
+        legend = ttk.Frame(self)
+        legend.pack(fill="x", pady=(4, 0))
+        ttk.Label(legend, text="No signal", foreground="#a02f17").pack(side=tk.LEFT)
+        ttk.Label(legend, text="Filled on run", foreground="#00695e").pack(side=tk.LEFT, padx=10)
+
+        self.canvas = tk.Canvas(self, width=500, height=500, highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True, pady=4)
+        self.canvas.bind("<Configure>", self.schedule_refresh)
+        self.canvas.bind("<ButtonPress-1>", self._start_selection)
+        self.canvas.bind("<B1-Motion>", self._update_selection)
+        self.canvas.bind("<ButtonRelease-1>", self._finish_selection)
+        self.summary = ttk.Label(self, anchor="w")
+        self.summary.pack(fill="x")
+        self.status = ttk.Label(self, anchor="w", text="Drag a line or rectangle on the detector image.")
+        self.status.pack(fill="x", pady=(3, 0))
+
+    def reset(self) -> None:
+        self.paths = ()
+        self.images = None
+        self.previews = []
+        self.mask_key = None
+        self.measurement = None
+        self.drag_start = None
+        self.view = None
+        self.status.config(text="Drag a line or rectangle on the detector image.")
+        self.schedule_refresh()
+
+    def schedule_refresh(self, *_event: object) -> None:
+        if self.refresh_id is None:
+            self.refresh_id = self.after_idle(self.refresh)
+
+    def refresh(self) -> None:
+        self.refresh_id = None
+        if not self.winfo_ismapped():
+            return
+        paths = tuple(self.app.filepaths)
+        try:
+            if len(paths) < 3:
+                raise ValueError("Select three to five detector images to view signal coverage.")
+            enabled, signal_floor, max_gap_area = self.app._interpolation_options()
+            calibration = self.app.calibration_path
+            calibration_key = (calibration, signal_floor) if calibration is not None else None
+            if paths != self.paths or calibration_key != self.loaded_calibration:
+                images = _load_detector_data(paths)
+                if calibration is not None:
+                    _, offsets, registration = _read_detector_calibration(calibration, paths)
+                    images = [
+                        _register_detector(image, shift_rc, signal_floor)
+                        for image, shift_rc in zip(images, registration)
+                    ]
+                    self.offsets = offsets[:, None, None]
+                self.images = np.stack(images)
+                self.previews = [_detector_preview(pixels, (1200, 900)) for pixels in self.images]
+                self.detector.config(values=[
+                    f"{i} · {path.name}" for i, path in enumerate(paths, start=1)
+                ])
+                self.detector.current(0)
+                self.paths = paths
+                self.loaded_calibration = calibration_key
+                self.mask_key = None
+
+            _, height, width = self.images.shape
+            bounds = self.app.crop_bounds or (0, 0, width, height)
+            key = (bounds, signal_floor, max_gap_area if enabled else None)
+            if key != self.mask_key:
+                left, top, right, bottom = bounds
+                active = self.images[:, top:bottom, left:right]
+                self.missing = _missing_signal(active, signal_floor)
+                if calibration is not None:
+                    self.missing |= active <= self.offsets
+                self.filled = (_interpolatable_pixels(self.missing, max_gap_area)
+                               if enabled else np.zeros_like(self.missing))
+                self.mask_key = key
+            self._draw(bounds, enabled)
+        except (OSError, ValueError) as exc:
+            self.canvas.delete("all")
+            self.view = None
+            self.summary.config(text=str(exc))
+
+    def _draw(self, bounds: CropBounds, enabled: bool) -> None:
+        _, height, width = self.images.shape
+        source_size = (width, height)
+        crop = self.app.crop_bounds
+        detector = self.detector.current()
+        image = self.previews[detector].copy()
+        image.thumbnail(
+            (max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())),
+            Image.Resampling.LANCZOS,
+        )
+
+        measured = ~self.missing.any(axis=0)
+        unfilled = self.missing & ~self.filled
+        remaining = unfilled.any(axis=0)
+        if self.all_detectors.get():
+            red, teal = remaining, ~measured & ~remaining
+        else:
+            red, teal = unfilled[detector], self.filled[detector]
+        left, top, right, bottom = bounds
+        state = np.zeros((height, width), dtype=np.uint8)
+        state[top:bottom, left:right] = np.where(red, 1, np.where(teal, 2, 0))
+        states = np.asarray(Image.fromarray(state).resize(image.size, Image.Resampling.NEAREST))
+        for index, colour in ((1, "#e65b3b"), (2, "#00a69b")):
+            opacity = Image.fromarray((states == index).astype(np.uint8) * 195)
+            image.paste(colour, (0, 0, *image.size), opacity)
+        if crop is not None:
+            image = _shade_crop(image, crop, source_size)
+
+        self.canvas.delete("all")
+        x0 = (self.canvas.winfo_width() - image.width) // 2
+        y0 = (self.canvas.winfo_height() - image.height) // 2
+        self.view = (x0, y0, x0 + image.width, y0 + image.height)
+        self.photo = ImageTk.PhotoImage(image, master=self)
+        self.canvas.create_image(x0, y0, anchor=tk.NW, image=self.photo)
+        for reference, colour in (
+            (self.app.reference_bounds, "#f7cf4a"), (self.app.flat_reference_bounds, "#6ae9fd")
+        ):
+            if reference is not None:
+                self.canvas.create_rectangle(
+                    *self._canvas_point(reference[:2]), *self._canvas_point(reference[2:]),
+                    outline=colour, width=2,
+                )
+        if self.measurement is not None:
+            first, last = self.measurement
+            self.canvas.create_line(*self._canvas_point(first), *self._canvas_point(last),
+                                    fill="#f7cf4a", width=2, arrow=tk.BOTH)
+        summary = f"{right - left} × {bottom - top} px · Measured on all detectors: {measured.mean():.1%}"
+        if enabled:
+            summary += f"\nAfter filling: {(~remaining).mean():.1%}"
+        self.summary.config(text=summary)
+
+    def _canvas_point(self, point: tuple[float, float]) -> tuple[float, float]:
+        x0, y0, x1, y1 = self.view
+        _, height, width = self.images.shape
+        x, y = point
+        return x0 + x * (x1 - x0) / width, y0 + y * (y1 - y0) / height
+
+    def _image_point(self, event: tk.Event) -> tuple[float, float]:
+        x0, y0, x1, y1 = self.view
+        _, height, width = self.images.shape
+        return (
+            min(max((event.x - x0) * width / (x1 - x0), 0), width),
+            min(max((event.y - y0) * height / (y1 - y0), 0), height),
+        )
+
+    def _start_selection(self, event: tk.Event) -> None:
+        if self.view is not None:
+            x0, y0, x1, y1 = self.view
+            if x0 <= event.x < x1 and y0 <= event.y < y1:
+                self.drag_start = self._image_point(event)
+
+    def _update_selection(self, event: tk.Event) -> None:
+        if self.drag_start is None or self.view is None:
+            return
+        points = (*self._canvas_point(self.drag_start), *self._canvas_point(self._image_point(event)))
+        self.canvas.delete("selection")
+        if self.mode.get() == "measure":
+            self.canvas.create_line(*points, fill="#f7cf4a", width=2, tags="selection")
+        else:
+            self.canvas.create_rectangle(*points, outline="#f7cf4a", width=2, tags="selection")
+
+    def _finish_selection(self, event: tk.Event) -> None:
+        first = self.drag_start
+        self.drag_start = None
+        self.canvas.delete("selection")
+        if first is None or self.view is None:
+            return
+        last = self._image_point(event)
+        mode = self.mode.get()
+        if mode == "measure":
+            self.measurement = first, last
+            self.show_measurement()
+        elif self.app.worker is not None and self.app.worker.is_alive():
+            self.status.config(text="Wait for the current reconstruction to finish.")
+        else:
+            x0, x1 = sorted((first[0], last[0]))
+            y0, y1 = sorted((first[1], last[1]))
+            bounds = floor(x0), floor(y0), ceil(x1), ceil(y1)
+            self._apply_selection(mode, bounds)
+        self.schedule_refresh()
+
+    def show_measurement(self, *_change: object) -> None:
+        if self.measurement is None or self.mode.get() != "measure":
+            return
+        first, last = self.measurement
+        distance_px = hypot(last[0] - first[0], last[1] - first[1])
+        try:
+            distance_um = distance_px * self.app._pixel_size() * 1e6
+        except (OSError, ValueError):
+            text = f"Length: {distance_px:.2f} px. Set the pixel size to measure in µm."
+        else:
+            text = f"Length: {distance_um:.2f} µm ({distance_px:.2f} px)"
+        self.status.config(text=text)
+
+    def _apply_selection(self, mode: str, bounds: CropBounds) -> None:
+        left, top, right, bottom = bounds
+        if right - left < 2 or bottom - top < 2:
+            self.status.config(text="Select a rectangle at least 2 × 2 pixels.")
+            return
+        _, height, width = self.images.shape
+        if mode == "crop":
+            self.app._apply_crop(bounds, (width, height))
+            self.status.config(text="Crop selected. Review its coverage before running.")
+            return
+        crop = self.app.crop_bounds or (0, 0, width, height)
+        if not (crop[0] <= left < right <= crop[2] and crop[1] <= top < bottom <= crop[3]):
+            self.status.config(text="Select the reference inside the current crop.")
+            return
+        signal = self.images[:, top:bottom, left:right]
+        _, signal_floor, _ = self.app._interpolation_options()
+        missing = _missing_signal(signal, signal_floor)
+        if self.app.calibration_path is not None:
+            missing |= signal <= self.offsets
+        measured = ~missing.any(axis=0)
+        if not measured.any():
+            self.status.config(text="Select a patch with signal in every detector.")
+            return
+        if mode == "flat":
+            self.app.flat_reference_bounds = bounds
+            self.app.toggle_interpolation_options()
+            description = "Flat reference strip set."
+        else:
+            self.app.reference_bounds = bounds
+            description = "Zero-height patch set."
+        self.status.config(text=f"{description} {measured.mean():.1%} measured on all detectors.")
+
+    def _clear_reference(self, *, flat: bool = False) -> None:
+        if flat:
+            self.app.flat_reference_bounds = None
+            self.app.toggle_interpolation_options()
+            self.status.config(text="Flat reference strip cleared.")
+        else:
+            self.app.reference_bounds = None
+            self.status.config(text="Zero-height patch cleared.")
+        self.schedule_refresh()
+
+
 def header() -> None:
     print("************************************************")
     print("*      SEM/BSE 3D surface reconstruction       *")
@@ -168,6 +659,12 @@ class SEMto3Dinterface:
 
         self.filepaths: list[Path] = []
         self.crop_bounds: CropBounds | None = None
+        self.reference_bounds: CropBounds | None = None
+        self.flat_reference_bounds: CropBounds | None = None
+        self.calibration_path: Path | None = None
+        self.uncalibrated_orientation = RADON_ORIENTATION
+        self.drift_path: Path | None = None
+        self.user_mask_preference: bool | None = None
         self.image_references: list[ImageTk.PhotoImage | None] = [None] * 5
         self.after_id: str | None = None
         self.worker: threading.Thread | None = None
@@ -215,6 +712,35 @@ class SEMto3Dinterface:
         self.z_scale_entry = tk.Entry(scale_frame)
         self.z_scale_entry.insert(0, str(DEFAULT_Z_SCALE))
         self.z_scale_entry.pack(fill="x")
+
+        direction = ttk.Frame(scale_frame)
+        direction.pack(fill="x", pady=(5, 0))
+        self.orientation_choice = ttk.Combobox(
+            direction, values=(RADON_ORIENTATION, CONSISTENT_ORIENTATION), state="readonly", width=20
+        )
+        self.orientation_choice.set(RADON_ORIENTATION)
+        self.orientation_choice.pack(side=tk.LEFT)
+        self.orientation_choice.bind("<<ComboboxSelected>>", self._change_orientation)
+        self.flip_height = tk.BooleanVar(value=False)
+        self.flip_height_button = ttk.Checkbutton(
+            direction, text="Reverse height sign", variable=self.flip_height, state=tk.DISABLED
+        )
+        self.flip_height_button.pack(side=tk.LEFT, padx=(5, 0))
+
+        calibration = ttk.Frame(scale_frame)
+        calibration.pack(fill="x", pady=(5, 0))
+        self.calibration_button = ttk.Button(
+            calibration, text="Load calibration…", command=self.load_calibration, state=tk.DISABLED
+        )
+        self.calibration_button.pack(side=tk.LEFT)
+        self.vickers_button = ttk.Button(
+            calibration, text="Fit Vickers…", command=self.fit_calibration, state=tk.DISABLED
+        )
+        self.vickers_button.pack(side=tk.LEFT, padx=4)
+        self.clear_calibration_button = ttk.Button(
+            calibration, text="Clear", command=self.clear_calibration, state=tk.DISABLED, width=6
+        )
+        self.clear_calibration_button.pack(side=tk.RIGHT)
 
         format_frame = tk.LabelFrame(
             self.left_frame, text="Output", padx=5, pady=5
@@ -271,6 +797,35 @@ class SEMto3Dinterface:
         )
         self.gaussian_entry.pack(anchor="w")
 
+        interpolation = tk.LabelFrame(self.left_frame, text="Signal gaps", padx=5, pady=5)
+        interpolation.pack(pady=3, fill="x")
+        self.interpolate_missing = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            interpolation, text="Fill small interior gaps", variable=self.interpolate_missing,
+            command=self.toggle_interpolation_options,
+        ).pack(anchor="w")
+        self.mask_missing = tk.BooleanVar(value=False)
+        self.mask_missing_button = tk.Checkbutton(
+            interpolation, text="Leave unresolved gaps blank", variable=self.mask_missing,
+            command=self.toggle_interpolation_options,
+        )
+        self.mask_missing_button.pack(anchor="w")
+        self.unmasked_cutoff = None
+        interpolation_row = tk.Frame(interpolation)
+        interpolation_row.pack(anchor="w")
+        tk.Label(interpolation_row, text="Signal floor").pack(side=tk.LEFT)
+        self.signal_floor = tk.StringVar(value=f"{DEFAULT_SIGNAL_FLOOR:g}")
+        self.signal_floor_entry = tk.Entry(
+            interpolation_row, textvariable=self.signal_floor, width=6, state=tk.DISABLED
+        )
+        self.signal_floor_entry.pack(side=tk.LEFT, padx=(2, 8))
+        tk.Label(interpolation_row, text="Max gap area (px)").pack(side=tk.LEFT)
+        self.max_gap_area = tk.StringVar(value=str(DEFAULT_MAX_GAP_AREA))
+        self.max_gap_area_entry = tk.Entry(
+            interpolation_row, textvariable=self.max_gap_area, width=6, state=tk.DISABLED
+        )
+        self.max_gap_area_entry.pack(side=tk.LEFT, padx=2)
+
         pixel_frame = tk.LabelFrame(
             self.left_frame, text="Pixel size (micrometres)", padx=5, pady=5
         )
@@ -285,7 +840,10 @@ class SEMto3Dinterface:
             command=self.toggle_pixel_size_entry,
         ).pack(side=tk.LEFT)
         tk.Label(pixel_row, text="manual").pack(side=tk.LEFT, padx=(10, 2))
-        self.pixel_size_entry = tk.Entry(pixel_row, width=12, state=tk.DISABLED)
+        self.pixel_size_text = tk.StringVar()
+        self.pixel_size_entry = tk.Entry(
+            pixel_row, textvariable=self.pixel_size_text, width=12, state=tk.DISABLED
+        )
         self.pixel_size_entry.pack(side=tk.LEFT)
 
         curvature_frame = tk.LabelFrame(
@@ -359,10 +917,25 @@ class SEMto3Dinterface:
             self.filename_labels.append(label)
 
     def _build_result_panel(self) -> None:
-        result_frame = tk.LabelFrame(self.root, text="Reconstruction")
-        result_frame.grid(row=0, column=2, padx=5, pady=5, sticky="nsew")
-        self.result_canvas = tk.Canvas(result_frame, width=500, height=500)
+        self.result_tabs = ttk.Notebook(self.root)
+        self.result_tabs.grid(row=0, column=2, padx=5, pady=5, sticky="nsew")
+        self.result_frame = ttk.Frame(self.result_tabs)
+        self.result_canvas = tk.Canvas(self.result_frame, width=500, height=500)
         self.result_canvas.pack(expand=True, fill="both", padx=5, pady=5)
+        self.coverage = _SignalCoverage(self.result_tabs, self)
+        self.result_tabs.add(self.result_frame, text="Reconstruction")
+        self.result_tabs.add(self.coverage, text="Signal coverage")
+        self.result_tabs.bind("<<NotebookTabChanged>>", self.coverage.schedule_refresh)
+        self.drift_frame = ttk.Frame(self.result_tabs)
+        self.drift_canvas = tk.Canvas(self.drift_frame, width=500, height=500)
+        self.drift_canvas.pack(expand=True, fill="both", padx=5, pady=5)
+        self.drift_canvas.bind("<Configure>", self._display_drift)
+        self.drift_canvas.bind("<Map>", self._display_drift)
+        self.result_tabs.bind("<<NotebookTabChanged>>", self._display_drift, add="+")
+        for option in (self.interpolate_missing, self.mask_missing, self.signal_floor, self.max_gap_area):
+            option.trace_add("write", self.coverage.schedule_refresh)
+        for option in (self.use_tiff_pixel_size, self.pixel_size_text):
+            option.trace_add("write", self.coverage.show_measurement)
 
     def _build_information_panel(self) -> None:
         info_frame = tk.LabelFrame(self.root, text="Information")
@@ -417,11 +990,7 @@ class SEMto3Dinterface:
                 max(1, min(720, self.root.winfo_screenwidth() - 40)),
                 max(1, min(480, self.root.winfo_screenheight() - 270)),
             )
-            previews = []
-            for pixels in images:
-                image = _prepare_preview_image(Image.fromarray(pixels.astype(np.float32)))
-                image.thumbnail(size, Image.Resampling.LANCZOS)
-                previews.append(image)
+            previews = [_detector_preview(pixels, size) for pixels in images]
         except (OSError, ValueError) as exc:
             messagebox.showerror("Crop unavailable", str(exc))
             return
@@ -430,16 +999,28 @@ class SEMto3Dinterface:
         self.root.wait_window(dialog)
         if dialog.result is None:
             return
-        left, top, right, bottom = dialog.result
-        if dialog.result == (0, 0, width, height):
+        self._apply_crop(dialog.result, (width, height))
+
+    def _apply_crop(self, bounds: CropBounds, source_size: tuple[int, int]) -> None:
+        width, height = source_size
+        left, top, right, bottom = bounds
+        for attribute in ("reference_bounds", "flat_reference_bounds"):
+            reference = getattr(self, attribute)
+            if reference is not None:
+                ref_left, ref_top, ref_right, ref_bottom = reference
+                if not (left <= ref_left < ref_right <= right and top <= ref_top < ref_bottom <= bottom):
+                    setattr(self, attribute, None)
+        self.toggle_interpolation_options()
+        if bounds == (0, 0, width, height):
             self.crop_bounds = None
             self.information.config(text="Using the full detector area.")
         else:
-            self.crop_bounds = dialog.result
+            self.crop_bounds = bounds
             self.information.config(
                 text=f"Shared crop applied. {right - left} × {bottom - top} pixels."
             )
         self.update_images()
+        self.coverage.schedule_refresh()
 
     def update_images(self) -> None:
         self.after_id = None
@@ -476,6 +1057,10 @@ class SEMto3Dinterface:
             return
         self.filepaths = [Path(path) for path in selected[:5]]
         self.crop_bounds = None
+        self.reference_bounds = None
+        self.flat_reference_bounds = None
+        self.clear_calibration()
+        self.coverage.reset()
         self.output_directory.set(str(self.filepaths[0].parent))
         self.output_directory_label.config(
             text=self._short_path(self.filepaths[0].parent)
@@ -485,6 +1070,8 @@ class SEMto3Dinterface:
         self.run_button.config(state=tk.NORMAL if valid else tk.DISABLED)
         self.reshuffle_button.config(state=tk.NORMAL if valid else tk.DISABLED)
         self.crop_button.config(state=tk.NORMAL if valid else tk.DISABLED)
+        self.calibration_button.config(state=tk.NORMAL if valid else tk.DISABLED)
+        self.vickers_button.config(state=tk.NORMAL if valid else tk.DISABLED)
         self.information.config(
             text=(
                 f"Loaded {count} detector images."
@@ -505,14 +1092,140 @@ class SEMto3Dinterface:
                 self.filepaths[-2],
             )
         self.update_images()
+        self.coverage.schedule_refresh()
 
     def display_reconstruction(self, image_path: str | Path) -> None:
-        width = max(self.result_canvas.winfo_width() - 10, 1)
-        height = max(self.result_canvas.winfo_height() - 10, 1)
+        self._display_output(self.result_canvas, Path(image_path))
+
+    def _display_drift(self, _event: tk.Event) -> None:
+        if self.drift_path is not None and self.drift_canvas.winfo_ismapped():
+            self._display_output(self.drift_canvas, self.drift_path)
+
+    def _display_output(self, canvas: tk.Canvas, image_path: Path) -> None:
+        width = max(canvas.winfo_width() - 10, 1)
+        height = max(canvas.winfo_height() - 10, 1)
         photo = self._preview(Path(image_path), width, height)
-        self.result_canvas.delete("all")
-        self.result_canvas.create_image(width // 2, height // 2, anchor=tk.CENTER, image=photo)
-        self.result_canvas.image = photo
+        canvas.delete("all")
+        canvas.create_image(width // 2, height // 2, anchor=tk.CENTER, image=photo)
+        canvas.image = photo
+
+    def load_calibration(self) -> None:
+        if len(self.filepaths) < 3:
+            messagebox.showerror("Detector calibration", "Select the detector images first.")
+            return
+        filename = filedialog.askopenfilename(
+            title="Load detector calibration", filetypes=[("Detector calibration", "*.json")]
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        try:
+            _read_detector_calibration(path, self.filepaths)
+        except ValueError as exc:
+            messagebox.showerror("Detector calibration", str(exc))
+            return
+        self._activate_calibration(path)
+        self.information.config(text=f"Loaded detector calibration {path.name}.")
+
+    def _activate_calibration(self, path: Path) -> None:
+        self.calibration_path = path
+        self.orientation_choice.set(CALIBRATED_RESPONSE)
+        self.orientation_choice.config(state=tk.DISABLED)
+        self.flip_height_button.config(state=tk.DISABLED)
+        self.clear_calibration_button.config(state=tk.NORMAL)
+        self.coverage.paths = ()
+        self.toggle_interpolation_options()
+        self.coverage.schedule_refresh()
+
+    def clear_calibration(self) -> None:
+        if self.calibration_path is not None:
+            self.information.config(text=f"Detector calibration cleared. {self.uncalibrated_orientation}.")
+        self.calibration_path = None
+        self.orientation_choice.set(self.uncalibrated_orientation)
+        self.orientation_choice.config(state="readonly")
+        self.clear_calibration_button.config(state=tk.DISABLED)
+        self._change_orientation()
+        self.coverage.schedule_refresh()
+
+    def _uses_slope_consistency(self) -> bool:
+        return self.calibration_path is None and self.uncalibrated_orientation == CONSISTENT_ORIENTATION
+
+    def _change_orientation(self, _event: tk.Event | None = None) -> None:
+        self.uncalibrated_orientation = self.orientation_choice.get()
+        self.flip_height_button.config(state=tk.NORMAL if self._uses_slope_consistency() else tk.DISABLED)
+        self.toggle_interpolation_options()
+
+    def fit_calibration(self) -> None:
+        paths = list(self.filepaths)
+        if len(paths) < 3:
+            messagebox.showerror("Vickers calibration", "Select the detector images first.")
+            return
+        try:
+            _, signal_floor, _ = self._interpolation_options()
+            with Image.open(paths[0]) as source:
+                dialog = _VickersDialog(self.root, source.copy(), paths[0].name)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Vickers calibration", str(exc))
+            return
+        self.root.wait_window(dialog)
+        if dialog.result is None:
+            return
+        corners, flat_bounds, angle = dialog.result
+        self._set_running(True)
+        self.information.config(text="Fitting Vickers calibration…")
+        self.worker = threading.Thread(
+            target=self._fit_vickers_worker, args=(paths, corners, flat_bounds, signal_floor, angle),
+            daemon=True,
+        )
+        self.worker.start()
+        self.root.after(100, self._poll_worker)
+
+    def _fit_vickers_worker(
+        self, paths: list[Path], corners: list[tuple[float, float]], flat: CropBounds,
+        signal_floor: float, face_angle_deg: float,
+    ) -> None:
+        try:
+            profile = fit_vickers_calibration(
+                paths, corners, flat, signal_floor=signal_floor, face_angle_deg=face_angle_deg,
+            )
+        except Exception as exc:
+            self.worker_results.put(("calibration_error", exc))
+        else:
+            self.worker_results.put(("calibration", profile))
+
+    def _save_vickers_calibration(self, profile: dict) -> None:
+        error = profile["fit"]["rms_fraction_of_contrast"]
+        if error > .15:
+            messagebox.showwarning(
+                "Vickers calibration",
+                f"The fit residual is {error:.0%} of the measured contrast. "
+                "Check the selected corners and choose a flat patch on the same material.",
+            )
+        while True:
+            filename = filedialog.asksaveasfilename(
+                title="Save new Vickers calibration", initialdir=self.output_directory.get(),
+                defaultextension=".json", filetypes=[("Detector calibration", "*.json")],
+                confirmoverwrite=False,
+            )
+            if not filename:
+                self.information.config(text="Vickers calibration was not saved.")
+                return
+            path = Path(filename)
+            try:
+                with path.open("x", encoding="utf-8") as file:
+                    json.dump(profile, file, indent=2)
+                    file.write("\n")
+                break
+            except FileExistsError:
+                messagebox.showerror("Vickers calibration", "Choose a new calibration filename.")
+            except OSError as exc:
+                self.information.config(text="Vickers calibration could not be saved.")
+                messagebox.showerror("Vickers calibration", str(exc))
+                return
+        self._activate_calibration(path)
+        self.information.config(
+            text=f"Active calibration: {path.name}. Fit RMS is {error:.1%} of measured contrast."
+        )
 
     def toggle_pixel_size_entry(self) -> None:
         state = tk.DISABLED if self.use_tiff_pixel_size.get() else tk.NORMAL
@@ -522,9 +1235,43 @@ class SEMto3Dinterface:
         state = tk.NORMAL if self.gaussian_enabled.get() else tk.DISABLED
         self.gaussian_entry.config(state=state)
 
+    def toggle_interpolation_options(self) -> None:
+        requires_mask = (
+            self.flat_reference_bounds is not None or self.calibration_path is not None
+            or self._uses_slope_consistency()
+        )
+        if requires_mask and self.user_mask_preference is None:
+            self.user_mask_preference = self.mask_missing.get()
+            self.mask_missing.set(True)
+        elif not requires_mask and self.user_mask_preference is not None:
+            self.mask_missing.set(self.user_mask_preference)
+            self.user_mask_preference = None
+        self.mask_missing_button.config(state=tk.DISABLED if requires_mask else tk.NORMAL)
+        self.z_scale_entry.config(state=tk.DISABLED if self.calibration_path is not None else tk.NORMAL)
+        filling = self.interpolate_missing.get()
+        masking = self.mask_missing.get()
+        self.signal_floor_entry.config(state=tk.NORMAL if filling or masking else tk.DISABLED)
+        self.max_gap_area_entry.config(state=tk.NORMAL if filling else tk.DISABLED)
+        if masking and self.unmasked_cutoff is None:
+            self.unmasked_cutoff = self.cutoff_slider.get()
+            self.cutoff_slider.set(0)
+            self.cutoff_slider.config(state=tk.DISABLED)
+        elif not masking and self.unmasked_cutoff is not None:
+            self.cutoff_slider.config(state=tk.NORMAL)
+            self.cutoff_slider.set(self.unmasked_cutoff)
+            self.unmasked_cutoff = None
+        self.toggle_curvature_options()
+
     def toggle_curvature_options(self) -> None:
         state = tk.NORMAL if self.remove_curvature.get() else tk.DISABLED
-        self.automatic_radio.config(state=state)
+        automatic = (
+            self.flat_reference_bounds is None and self.calibration_path is None
+            and not self._uses_slope_consistency()
+        )
+        self.automatic_radio.config(
+            state=state if automatic else tk.DISABLED,
+            text="automatic" if automatic else "automatic (skipped)",
+        )
         self.manual_radio.config(state=state)
         self.toggle_manual_curvature_entries()
 
@@ -534,17 +1281,30 @@ class SEMto3Dinterface:
         self.rx_entry.config(state=state)
         self.ry_entry.config(state=state)
 
+    def _pixel_size(self) -> float:
+        if self.use_tiff_pixel_size.get():
+            return get_pixel_width(self.filepaths[0])
+        manual = float(self.pixel_size_entry.get())
+        if not np.isfinite(manual) or manual <= 0:
+            raise ValueError("Manual pixel size must be positive")
+        return manual * 1e-6
+
+    def _interpolation_options(self) -> tuple[bool, float, int]:
+        interpolate_missing = self.interpolate_missing.get()
+        signal_floor = (
+            float(self.signal_floor.get())
+            if interpolate_missing or self.mask_missing.get() else DEFAULT_SIGNAL_FLOOR
+        )
+        max_gap_area = int(self.max_gap_area.get()) if interpolate_missing else DEFAULT_MAX_GAP_AREA
+        if not np.isfinite(signal_floor) or max_gap_area < 1:
+            raise ValueError("Enter a finite signal floor and a positive maximum gap area")
+        return interpolate_missing, signal_floor, max_gap_area
+
     def _read_parameters(self) -> dict[str, object]:
         if len(self.filepaths) < 3:
             raise ValueError("Select at least three detector images")
-        z_scale = float(self.z_scale_entry.get())
-        if self.use_tiff_pixel_size.get():
-            pixel_size = get_pixel_width(self.filepaths[0])
-        else:
-            manual = float(self.pixel_size_entry.get())
-            if manual <= 0:
-                raise ValueError("Manual pixel size must be positive")
-            pixel_size = manual * 1e-6  # GUI value is in micrometres.
+        z_scale = float(self.z_scale_entry.get()) if self.calibration_path is None else DEFAULT_Z_SCALE
+        pixel_size = self._pixel_size()
 
         remove_curvature = self.remove_curvature.get()
         curvature_mode = self.curvature_mode.get()
@@ -555,6 +1315,9 @@ class SEMto3Dinterface:
             if manual_rx == 0 or manual_ry == 0:
                 raise ValueError("Manual curvature radii must be nonzero")
 
+        interpolate_missing, signal_floor, max_gap_area = self._interpolation_options()
+        consistent = self._uses_slope_consistency()
+
         return {
             "plot_images_decomposition": self.save_images.get(),
             "gaussian_filter_enabled": self.gaussian_enabled.get(),
@@ -563,13 +1326,23 @@ class SEMto3Dinterface:
             "curvature_mode": curvature_mode,
             "manual_rx": manual_rx,
             "manual_ry": manual_ry,
-            "cutoff_frequency": self.cutoff_slider.get() / 100.0,
+            "cutoff_frequency": 0.0 if self.mask_missing.get() else self.cutoff_slider.get() / 100.0,
             "save_file_type": self.output_format.get(),
             "time_stamp": self.timestamp_enabled.get(),
             "pixelsize": pixel_size,
             "z_scaling_factor_per_pixel": z_scale,
             "output_dir": Path(self.output_directory.get()),
             "crop_bounds": self.crop_bounds,
+            "interpolate_missing": interpolate_missing,
+            "signal_floor": signal_floor,
+            "max_gap_area": max_gap_area,
+            "reference_bounds": self.reference_bounds,
+            "mask_missing": self.mask_missing.get(),
+            "flat_reference_bounds": self.flat_reference_bounds,
+            "remove_average_slope": self.coverage.remove_average_slope.get(),
+            "detector_calibration": self.calibration_path,
+            "orientation": "consistent" if consistent else "radon",
+            "flip_height": consistent and self.flip_height.get(),
         }
 
     def _set_running(self, running: bool) -> None:
@@ -579,6 +1352,17 @@ class SEMto3Dinterface:
         self.crop_button.config(state=state)
         self.run_button.config(state=state)
         self.exit_button.config(state=state)
+        self.calibration_button.config(state=state)
+        self.vickers_button.config(state=state)
+        self.orientation_choice.config(
+            state=tk.DISABLED if running or self.calibration_path is not None else "readonly"
+        )
+        self.flip_height_button.config(
+            state=tk.NORMAL if not running and self._uses_slope_consistency() else tk.DISABLED
+        )
+        self.clear_calibration_button.config(
+            state=state if self.calibration_path is not None else tk.DISABLED
+        )
 
     def run(self) -> None:
         try:
@@ -587,6 +1371,10 @@ class SEMto3Dinterface:
             messagebox.showerror("Invalid parameters", str(exc))
             return
         self._set_running(True)
+        self.show_drift_comparison = parameters["flat_reference_bounds"] is not None
+        self.drift_path = None
+        if str(self.drift_frame) in self.result_tabs.tabs():
+            self.result_tabs.hide(self.drift_frame)
         self.information.config(text="Reconstruction is running...")
         self.worker = threading.Thread(
             target=self._run_worker, args=(list(self.filepaths), parameters), daemon=True
@@ -611,15 +1399,36 @@ class SEMto3Dinterface:
             return
 
         self._set_running(False)
+        if status == "calibration_error":
+            self.information.config(text="Vickers calibration failed.")
+            messagebox.showerror("Vickers calibration", str(payload))
+            return
+        if status == "calibration":
+            self._save_vickers_calibration(payload)
+            return
         if status == "error":
             self.information.config(text="Reconstruction failed.")
             messagebox.showerror("Reconstruction failed", str(payload))
             return
 
-        image_name, _, _, _, warning = payload
+        image_name, _, _, z, warning = payload
+        self.result_tabs.select(self.result_frame)
+        self.root.update_idletasks()
         self.display_reconstruction(image_name)
+        if self.show_drift_comparison:
+            result_path = Path(image_name)
+            comparison = result_path.with_name(
+                result_path.name.replace("Surface_FFT", "Surface_Drift_comparison", 1)
+            )
+            if comparison.is_file():
+                self.drift_path = comparison
+                self.result_tabs.add(self.drift_frame, text="Drift comparison")
         output = Path(image_name).parent
-        self.information.config(text=f"Reconstruction finished. Output: {output}")
+        retained = np.isfinite(z).mean()
+        status = "Reconstruction finished."
+        if retained < 1:
+            status = f"Partial reconstruction. {retained:.1%} of the crop reconstructed."
+        self.information.config(text=f"{status} Output: {output}")
         if warning:
             messagebox.showwarning("Reconstruction warning", warning)
 

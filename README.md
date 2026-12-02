@@ -89,6 +89,74 @@ Use **Crop…** to trim the left, right, top, and bottom edges with the
 on each image. **Apply** uses the crop for reconstruction, **Reset** restores
 the full area in the editor, and **Cancel** discards your edits.
 
+**Signal interpolation** fills small interior gaps before reconstruction.
+Enable **Fill small interior gaps** and set the signal floor in the original
+image units and the maximum gap area in pixels. The defaults are 0 and 64.
+The same settings apply to all detectors. Each gap is filled from nearby
+measured values in its own detector image. Gaps that touch the crop boundary,
+exceed the area limit, or include pixels missing in every detector are skipped.
+When interpolation is enabled, `Interpolation_mask.png` marks the filled and
+skipped pixels by detector.
+
+Enable **Leave unresolved gaps blank** for a partial reconstruction. Only
+pixels with usable readings from every detector enter the fit and the masked
+FFT integration. The result uses one connected region, anchored to the
+zero-height patch when one is selected. Grey areas in the preview have no
+height estimate. CSV and NPZ export these heights as NaN, and VTK blanks
+them. The FFT cutoff is set to 0% in this mode. Small-gap interpolation
+and Gaussian smoothing remain available.
+
+Open **Signal coverage** to check the current crop before running. Switch
+detectors with the dropdown and use **Overlay all detectors** to see where
+any detector is missing signal. The summary shows the fraction measured by
+every detector and, when interpolation is on, the expected fraction after
+filling. **Measure** gives the length of a line you draw in the image.
+Use **Select crop** to drag a shared reconstruction rectangle. To set the
+height origin, draw a **Zero-height patch** inside that rectangle. The
+median reconstructed height of its fully measured pixels is set to zero.
+
+Choose **Flat reference strip** and mark a known flat, unworn region inside
+the crop. Its measured slopes determine a spatial drift correction applied
+before integration. **Remove average slope** is on by default and levels
+the final height map by subtracting a plane fitted to the measured heights
+in the strip. Clear the checkbox to keep the residual inclination while
+correcting spatial drift. The reconstruction uses free edges and keeps
+unresolved gaps blank. The **Drift comparison** tab shows the effect of
+these corrections on a common height scale. If there is no separate
+zero-height patch, the flat strip sets the height origin. Automatic
+curvature removal is skipped in this mode.
+
+**Load calibration…**, below the Z scale field, uses the calibrated detector
+response for slope orientation and height scaling. The active mode is shown
+above the button.
+
+With no profile loaded, choose **Slope consistency** to orient the two
+principal slope images by minimizing their curl. This tests both
+handednesses and uses the orientation that best fits the gradients of a
+single surface. Use **Reverse height sign** if a known depression appears
+raised. The method uses your Z scale, free edges, and blank unresolved
+gaps. Absolute height still depends on the Z scale, which may need to be
+checked for the selected orientation and crop. A **Flat reference strip**
+can correct broad slope drift on the unworn surface.
+
+**Fit Vickers…** opens the first detector image. Drag to zoom, click the
+four outer corners of the imprint, and draw a patch on nearby flat material.
+The standard 136° angle between opposite faces is selected by default.
+Enable **Custom angle** to enter a different included angle in degrees.
+The fit aligns the raw detector images, samples the flat patch and interiors
+of the Vickers facets, and saves and activates a detector response JSON.
+The imprint may lie outside the reconstruction crop. Use original detector
+images with signal on all four faces to fit a profile.
+
+Calibration also enables an experimental option for enclosed gaps with two
+surviving detectors. It compares a directional
+slope estimate with harmonic interpolation on two non-overlapping intact
+patches of the same shape. Both tests must improve for the gap to be
+estimated. These estimates are orange in the surface preview and flagged in
+NPZ, CSV and VTK exports. Other gaps stay blank. The check compares with
+the all-detector reconstruction on the intact patches, so it measures
+consistency within the dataset.
+
 The GUI intentionally provides only the FFT reconstruction. Atomic-number
 correction and direct profile integration have been removed.
 
@@ -116,6 +184,51 @@ Use `--crop LEFT TOP RIGHT BOTTOM` to apply the same crop to every detector.
 Coordinates are zero-based pixels after SEM footer removal, with the right and
 bottom edges excluded. The Python API accepts the same coordinates as
 `crop_bounds=(left, top, right, bottom)`.
+
+Use `--interpolate-missing` to enable signal interpolation. Override the defaults
+with `--signal-floor` and `--max-gap-area`. The corresponding Python options
+are `interpolate_missing=True`, `signal_floor`, and `max_gap_area`.
+The Python API also accepts `reference_bounds` in the same pixel coordinates
+as `crop_bounds`.
+Use `--mask-missing` on the CLI or `mask_missing=True` in Python to enable
+the partial reconstruction.
+Use `--flat-reference LEFT TOP RIGHT BOTTOM` or `flat_reference_bounds` to
+fit slope drift and level the result. Use `--keep-average-slope` or
+`remove_average_slope=False` to skip leveling. Use `--detector-calibration FILE.json` or
+`detector_calibration=Path("FILE.json")` for calibrated slope constraints.
+Use `--orientation consistent` (`orientation="consistent"`) for slope
+consistency without a profile, with optional `--flip-height`
+(`flip_height=True`). These options use zero FFT cutoff.
+
+### Detector calibration format
+
+The JSON keys under `detectors` must match the input filenames. Each entry
+contains `response` with three coefficients in the order flat response,
+response to row slope, and response to column slope. Use the original TIFF
+intensity units and slopes in height per unit lateral distance. Positive row
+and column directions are down and right in the original detector image.
+Optional `offset` is the electronic offset in intensity units, and
+`shift_rc` is the alignment shift in row and column pixels. The model
+assumes a common local brightness multiplier after subtracting the offsets.
+Use a calibration from the same acquisition settings. The calibrated
+responses set the physical Z scale for these runs.
+The Python API also provides
+`fit_vickers_calibration(images, corners_xy, flat_bounds)`, which returns
+the profile as a dictionary. Use zero-based column and row coordinates in
+the first detector image. Pass `face_angle_deg` to specify a custom angle
+between opposite faces.
+
+This example shows the file structure with illustrative coefficients.
+
+```json
+{
+  "detectors": {
+    "detector_A.tif": {"response": [21000, 0, 7000]},
+    "detector_B.tif": {"response": [15000, 6000, 0], "offset": 250},
+    "detector_C.tif": {"response": [19000, -5000, 0], "shift_rc": [-0.5, 0]}
+  }
+}
+```
 
 Run `sem2surface --help` for the complete list of options. VTK output requires
 the optional `vtk` installation described above.
